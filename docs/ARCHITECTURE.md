@@ -14,11 +14,11 @@ This guide describes the implemented system as of **October 26, 2026**. It separ
 | Local development server | Vite, `vite.config.js` | Serve the UI and proxy `/api` requests to port 8000. |
 | Frontend connection adapter | `bridge.py` | Validate requests, admit one active run, start a worker, persist state, expose local HTTP endpoints. |
 | Worker process | `bridge_worker.py` | Call the existing pipeline and translate observed console messages and returned state into JSON-line events. |
-| Existing Python project | `pipeline.py`, `agents.py`, `tools.py` | Define orchestration, prompts, model calls, web search, and extraction behavior. |
+| Research package | `research/pipeline.py`, `research/agents.py`, `research/tools.py` | Define orchestration, prompts, model calls, web search, and extraction behavior. |
 | External services | NVIDIA, Tavily, source websites | Generate model responses, return search results, and serve page content. |
 | Local persistence | `frontend/.data/research.sqlite3` | Store run state and outputs for reopening in the UI. |
 
-The adapter does not monkeypatch the existing Python modules. Model selection and prompts remain owned by `agents.py`; tool behavior remains owned by `tools.py`; execution order remains owned by `pipeline.py`.
+The adapter does not monkeypatch the research package. Model selection and prompts live in `research/agents.py`; tool behavior lives in `research/tools.py`; execution order lives in `research/pipeline.py`.
 
 ## 2. Component graph
 
@@ -44,8 +44,10 @@ flowchart TB
         Search[Search agent]
         Reader[Reader agent]
         Writer[Writer chain]
+        Verifier[Evidence verifier]
+        Synthesis[Bounded report revision]
         Critic[Critic chain]
-        Pipeline --> Search --> Reader --> Writer --> Critic
+        Pipeline --> Search --> Reader --> Writer --> Verifier --> Synthesis --> Critic
     end
     Hook --> Proxy
     Worker -->|Import and invoke| Pipeline
@@ -56,6 +58,8 @@ flowchart TB
     Search -. Model calls .-> NVIDIA[NVIDIA API]
     Reader -. Model calls .-> NVIDIA
     Writer -. Model calls .-> NVIDIA
+    Verifier -. Model calls .-> NVIDIA
+    Synthesis -. Model calls .-> NVIDIA
     Critic -. Model calls .-> NVIDIA
 ```
 
@@ -80,7 +84,7 @@ sequenceDiagram
     API->>Worker: Spawn with topic argument and empty stdin
     Worker-->>API: ready event
     Worker->>Pipeline: run_research_pipeline(topic)
-    loop Search, reader, writer, critic
+    loop Search, reader, writer, verifier, synthesis, critic
         Pipeline-->>Worker: Existing console stage/output messages
         Worker-->>API: stage or output event
         API->>DB: Save latest state
@@ -88,7 +92,7 @@ sequenceDiagram
         API->>DB: Read saved state
         API-->>UI: Status and available output
     end
-    Pipeline-->>Worker: Four-field state dictionary
+    Pipeline-->>Worker: Research state with sources and verification
     Worker-->>API: result event
     API->>DB: Save final state and finished timestamp
     UI->>API: GET /api/research/{id}
@@ -116,19 +120,23 @@ The dictionary contains:
 
 | Field | Produced by | Used by |
 | :--- | :--- | :--- |
-| `search_results` | Search agent's final message plus original web search tool records | Reader, writer, frontend source extraction. |
-| `scraped_content` | Reader agent's final message plus successful page excerpts and URLs | Writer and agent-output disclosure. |
+| `search_results` | Search agent's final message plus structured search source records | Reader, writer, frontend source display. |
+| `scraped_content` | Reader agent's final message plus successful page excerpts and URLs | Agent-output disclosure. |
 | `report` | Writer chain | Critic, report viewer, Markdown export. |
 | `feedback` | Critic chain | Review viewer and score extraction. |
+| `sources` | Search records enriched with successful page excerpts and read status | Bridge persistence and source status display. |
+| `verification` | Verifier output checked against report text and exact source quotes, including bounded revision cycles | Evidence tab, export, and quality status. |
 
 ### Important constraints
 
-- Search exposes up to five Tavily results to its agent, including each result's title, URL, and the first 300 characters of its content.
+- Search is capped at two queries per run and exposes up to five results per call, including each result's title, URL, a short snippet, and retrieval timestamp. The tool returns these as structured JSON records.
 - The search agent's final answer is free-form text. The pipeline also retains the actual `web_search` tool messages and extracts their explicit URL records. A run fails if no usable source URLs are returned by the tool.
 - The reader receives explicit source URLs followed by the search results. The previous 800-character truncation has been removed.
-- The reader is prompted to invoke `scrape_url` and try another listed source after a failed request. The pipeline requires at least one successful reader tool result before starting the writer.
-- The scraper requests a page with an 8-second timeout, checks HTTP status, parses the response bytes to preserve text encoding, removes several non-content tags, and prefers the main/article content. It returns up to 3,000 characters and converts caught exceptions to an error string.
-- The writer requests an introduction, at least three key findings, a conclusion, and source URLs.
+- The reader receives a per-run `scrape_url` tool restricted to exact URLs returned by search. It may try another approved source after a failed request; duplicate reads are cached and total page reads are capped at eight.
+- The fetcher allows only public HTTP(S) destinations, blocks credentials and unusual ports, validates every redirect, rejects cross-domain redirects, and allows at most three redirects. Requests have connect/read timeouts of 3/8 seconds, a 1 MB response limit, and a 6,000-character extracted-text limit.
+- The writer requests an introduction, at least three key findings, a conclusion, and inline citations to the source IDs.
+- The verifier asks for report passages, citation IDs, evidence quotes, and supported/conflicting/unsupported labels. The pipeline validates that passages exist in the report, cited IDs appear in those passages, and quotes occur in retrieved source text. Labels without valid quotes are downgraded to unsupported. This model-assisted check cannot guarantee entailment.
+- Synthesis revises flagged claims at most twice, preserving supported claims and citations, qualifying unsupported claims, and describing conflicting evidence. The final revised report is checked again before critique.
 - The critic requests a score out of ten, strengths, areas to improve, and a one-line verdict.
 
 Reader success is checked against tool messages rather than the final summary alone. This establishes that page content was returned, but does not certify its factual accuracy or quality.
@@ -147,7 +155,7 @@ The worker observes the pipeline's existing print calls and sends one JSON objec
 
 This is an adapter to a console-oriented pipeline, not a native pipeline event API. Renaming its printed stage or output markers can break intermediate progress display. The final returned dictionary is still needed to populate final output.
 
-The original `tools.py` performs an import-time web search. Its console text is suppressed by the observer before stage observation begins; the actual network call remains part of the existing module's behavior.
+Importing `research/tools.py` does not start a search; the Tavily client is created on the first explicit search call.
 
 ## 6. Run lifecycle and persistence
 
@@ -163,7 +171,7 @@ stateDiagram-v2
     failed --> [*]
 ```
 
-**`complete` describes execution, not research quality.** The inspected live run finished all four calls while its report lacked research and its critic score was 2/10.
+**`complete` describes execution, not research quality.** The evidence tab exposes claim-check results, but source interpretation still needs human review.
 
 The SQLite `runs` table stores the run ID, creation time, and a JSON payload. That payload contains the topic, stage timestamps, execution status, original outputs, derived source links, score, word count, and any error. State is saved as events arrive, so earlier observed outputs can survive a later failure.
 
@@ -182,14 +190,14 @@ The browser saves the selected run ID in local storage when available. Provider 
 
 Selected-run polling runs every 1.5 seconds and stops after a terminal status. Connection and history refresh every 5 seconds. Changing the selected run aborts its prior fetch context. The default frontend request timeout is 15 seconds; that HTTP timeout does not cancel research running in the worker.
 
-Source URLs are derived from the search answer and report. They are not a complete tool-execution audit. The original pipeline does not provide an exact scraped-page count, so new reader completions display “Source analysis ready.”
+Structured source records and validated claim checks are persisted with each completed run. The verifier output remains a model judgment and does not provide a human-reviewed or benchmarked quality guarantee.
 
 ## 8. Configuration and local boundaries
 
 - The bridge binds to `127.0.0.1:8000`; Vite serves the UI at `127.0.0.1:5173`.
 - The bridge and existing Python code load the project root `.env`.
-- All four model stages use `NVIDIA_API_KEY`; Tavily uses `TAVILY_API_KEY`.
-- The current model name is read from the literal model configuration in `agents.py` without importing that module for health checks.
+- All six model stages use `NVIDIA_API_KEY`; Tavily uses `TAVILY_API_KEY`.
+- The current model name is read from the literal model configuration in `research/agents.py` without importing that module for health checks.
 - Provider keys are not returned in the API. Known configured key values are removed from error messages before display.
 - Search queries go to Tavily. Model prompts and research context go to NVIDIA. Scraping requests go to source websites.
 - There is no login, tenancy model, distributed queue, or production deployment boundary in the current local adapter.
@@ -202,15 +210,13 @@ The checks execute the original pipeline with substituted external components an
 
 ## 10. Proposed next architecture improvements
 
-These are design recommendations only. Implementing them would require a separate change to the existing pipeline or its contracts.
+The source-record and claim-verification foundations are implemented. These are the remaining design recommendations.
 
 | Priority | Improvement | Benefit |
 | :--- | :--- | :--- |
-| First | Carry structured source records with explicit URLs between search and reader. | Removes dependence on URLs surviving a free-form search summary. |
-| Next | Validate final report substance and citation coverage in addition to the implemented reader checks. | Identifies weak reports after successful page retrieval. |
-| Next | Replace console observation with typed progress events. | Keeps the adapter independent of print formatting. |
-| Next | Distinguish execution status from evidence and quality status. | Makes “finished” and “usable research” separately visible. |
-| Later | Add provider timeouts, bounded retries, and stage recovery. | Makes external failures easier to manage without repeating completed work. |
-| If deployment expands | Add authentication, durable job ownership, and a queue. | Supports multiple users or machines beyond the current local service. |
+| First | Complete the 24-case agent, baseline, and judge runs and collect human ratings. | Measures quality against the frozen 65-page corpus. |
+| Next | Replace console stage detection with typed progress events. | Keeps the adapter independent of print formatting. |
+| Later | Extend checkpoint recovery to cloud jobs and failures before a page is read. | Avoids repeating more completed work after interruptions. |
+| If deployment expands | Pin validated DNS addresses, then add authentication, durable job ownership, and a queue. | Tightens fetch isolation and supports multiple users or machines. |
 
 The approved reader fix now preserves actual tool URLs and checks successful page reads. A typed source-record contract and explicit evidence/quality status would further improve the current text-based interface.

@@ -39,6 +39,10 @@ orjson>=3.9.0
 # Typing support (helps in bigger projects)
 pydantic>=2.5.0
 
+# Database & vector store
+psycopg[binary]>=3.1.0
+pinecone>=5.0.0
+
 # Optional (for advanced parsing / HTML cleanup)
 html5lib>=1.1
 

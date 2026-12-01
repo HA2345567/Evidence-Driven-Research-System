@@ -8,7 +8,8 @@
     "dev": "bun dev.js",
     "dev:ui": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "db:push": "prisma db push --schema ../prisma/schema.prisma --skip-generate"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
@@ -19,6 +20,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.4",
+    "prisma": "^6",
     "vite": "^6.0.5"
   }
 }

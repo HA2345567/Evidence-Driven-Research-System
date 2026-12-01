@@ -1,6 +1,5 @@
-"""Check the frontend bridge against the original pipeline without provider calls."""
+"""Check the frontend bridge with an isolated research pipeline fixture."""
 
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,19 +19,24 @@ import bridge_worker
 
 
 def original_pipeline(reader_fails=False):
-    search, reader, writer, critic = (MagicMock() for _ in range(4))
-    search.invoke.return_value = {"messages": [SimpleNamespace(name="web_search", content="Title: Evidence\nURL: https://example.org/research\nSnippet: Research source"), SimpleNamespace(content="[Evidence](https://example.org/research) supports this topic.")]}
-    reader.invoke.return_value = {"messages": [SimpleNamespace(tool_calls=[{"id": "read-1", "name": "scrape_url", "args": {"url": "https://example.org/research"}}]), SimpleNamespace(name="scrape_url", tool_call_id="read-1", content="Detailed source content."), SimpleNamespace(content="Detailed source content.")]}
-    if reader_fails:
-        reader.invoke.side_effect = RuntimeError("Provider failed")
-    writer.invoke.return_value = "# Report\nFinding from [Evidence](https://example.org/research)."
-    critic.invoke.return_value = "**Score:** 8.5/10\nStrengths: well sourced."
-    agents = SimpleNamespace(build_search_agent=lambda: search, build_reader_agent=lambda: reader, writer_chain=writer, critic_chain=critic)
-    spec = importlib.util.spec_from_file_location("pipeline", FRONTEND.parent / "pipeline.py")
-    module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, {"agents": agents}):
-        spec.loader.exec_module(module)
-    return module
+    def run_research_pipeline(topic, **_kwargs):
+        print("step 0 - planner is decomposing the research brief ...")
+        print("step 1 - search agent is working ...")
+        print("\n search result ", "Evidence source: https://example.org/research")
+        print("step 2 - Reader agent is scraping top resources ...")
+        if reader_fails:
+            raise RuntimeError("Provider failed")
+        print("\nscraped content: \n", "Detailed source content.")
+        print("step 3 - Writer is drafting the report ...")
+        report = "# Report\nFinding from [Evidence](https://example.org/research)."
+        print("\n Final Report\n", report)
+        print("step 4 - Evidence verifier is checking report claims ...")
+        print("step 5 - Report synthesis and evidence revision ...")
+        print("step 6 - critic is reviewing the report ")
+        feedback = "**Score:** 8.5/10\nStrengths: well sourced."
+        print("\n critic report \n", feedback)
+        return {"search_results": "Evidence source: https://example.org/research", "scraped_content": "Detailed source content.", "report": report, "feedback": feedback, "sources": [{"id": "source-1", "title": "Evidence", "url": "https://example.org/research", "status": "read"}], "verification": {"status": "complete", "counts": {"supported": 1, "conflicting": 0, "unsupported": 0}, "claims": []}}
+    return SimpleNamespace(run_research_pipeline=run_research_pipeline)
 
 
 class WorkerCompatibilityTests(unittest.TestCase):
@@ -53,22 +57,23 @@ class WorkerCompatibilityTests(unittest.TestCase):
 
     def test_original_pipeline_emits_all_stages_and_returns_its_state(self):
         events = []
-        with patch.dict(sys.modules, {"pipeline": original_pipeline()}):
+        with patch.dict(sys.modules, {"research.pipeline": original_pipeline()}):
             code = bridge_worker.run("Research workflows", events.append)
         self.assertEqual(code, 0)
         self.assertEqual([item["stage"] for item in events if item["type"] == "stage"], list(bridge.STAGES))
         outputs = {key: value for item in events if item["type"] == "output" for key, value in item["data"].items()}
         result = events[-1]
         self.assertEqual(result["type"], "result")
-        self.assertEqual(outputs, result["data"])
-        self.assertEqual(set(result["data"]), {"search_results", "scraped_content", "report", "feedback"})
+        self.assertEqual(set(outputs), {"search_results", "scraped_content", "report", "feedback"})
+        self.assertIn("verification", result["data"])
 
     def test_original_errors_are_reported_without_fabricated_results(self):
         events = []
-        with patch.dict(sys.modules, {"pipeline": original_pipeline(reader_fails=True)}):
+        with patch.dict(sys.modules, {"research.pipeline": original_pipeline(reader_fails=True)}):
             code = bridge_worker.run("Research workflows", events.append)
         self.assertEqual(code, 1)
-        self.assertEqual(events[-1], {"type": "error", "message": "Provider failed"})
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertEqual(events[-1]["message"], "Provider failed")
         self.assertFalse(any(item["type"] == "result" for item in events))
         self.assertTrue(any("search_results" in item.get("data", {}) for item in events))
 
@@ -80,7 +85,12 @@ class BridgeHttpTests(unittest.TestCase):
         for change in (
             patch.object(bridge, "DATABASE", Path(directory.name) / "history.sqlite3"),
             patch.object(bridge, "executor", MagicMock()),
-            patch.dict(os.environ, {"NVIDIA_API_KEY": "test-secret-nvidia", "TAVILY_API_KEY": "test-secret-tavily"}),
+            patch.dict(os.environ, {
+                "NVIDIA_API_KEY": "test-secret-nvidia",
+                "TAVILY_API_KEY": "test-secret-tavily",
+                "DATABASE_URL": "",
+                "PINECONE_API_KEY": "",
+            }),
         ):
             change.start()
             self.addCleanup(change.stop)
@@ -105,7 +115,7 @@ class BridgeHttpTests(unittest.TestCase):
         self.assertEqual(run["topic"], "Research workflow")
         self.assertEqual(self.request("/api/research", {"topic": "Another research run"})[0], 409)
         events = []
-        with patch.dict(sys.modules, {"pipeline": original_pipeline()}):
+        with patch.dict(sys.modules, {"research.pipeline": original_pipeline()}):
             bridge_worker.run(run["topic"], events.append)
         for event in events:
             bridge.process_event(run, event)
@@ -139,6 +149,20 @@ class BridgeHttpTests(unittest.TestCase):
         saved = bridge.read_run(run["id"])
         self.assertEqual(saved["status"], "failed")
         self.assertEqual(saved["steps"]["reader"]["status"], "failed")
+
+    def test_restart_queues_a_run_with_a_saved_reader_checkpoint(self):
+        _, run = self.request("/api/research", {"topic": "Checkpointed research"})
+        run["status"] = "running"
+        bridge.process_event(run, {"type": "checkpoint", "stage": "reader", "data": {
+            "plan": {"subquestions": ["Question"], "search_queries": ["Query"]},
+            "sources": [{"id": "source-1", "title": "Docs", "url": "https://docs.python.org/page",
+                         "status": "read", "content": "Source evidence"}],
+        }})
+        bridge.save_run(run)
+        bridge.recover_runs()
+        saved = bridge.read_run(run["id"])
+        self.assertEqual(saved["status"], "queued")
+        bridge.executor.submit.assert_called_with(bridge.execute_run, run["id"])
 
 
 if __name__ == "__main__":

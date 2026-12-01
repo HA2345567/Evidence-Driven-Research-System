@@ -1,6 +1,6 @@
 # Research Studio frontend
 
-React and Vite frontend for the multi-agent research project. UI and local connection files live in this folder. The bridge calls the project's Python pipeline directly; reader validation and page extraction are owned by `pipeline.py` and `tools.py`.
+React and Vite frontend for the research project. UI and local connection files live here. The bridge runs `research/pipeline.py`; reader validation and page extraction live in `research/tools.py`.
 
 ## Start with Bun
 
@@ -17,9 +17,9 @@ Open http://127.0.0.1:5173. The command starts Vite on port 5173 and the fronten
 
 Browsers cannot directly import or execute Python. `bridge.py` exposes local endpoints for the frontend and starts `bridge_worker.py` for each research run. The worker imports and calls the existing `run_research_pipeline(topic)` function. It observes the pipeline's existing console stage messages and returned state; it does not patch or replace project functions or change any provider, model, prompt, tool, or retry settings.
 
-Your original code reads `NVIDIA_API_KEY` and `TAVILY_API_KEY` from the root `.env` file. Those keys stay in Python. The frontend displays the model configured in the original `agents.py`.
+The research package reads `NVIDIA_API_KEY` and `TAVILY_API_KEY` from the root `.env` file. Those keys stay in Python. The frontend displays the model configured in `research/agents.py`.
 
-Reports, critic feedback, and source URLs come from the pipeline's output. Stage status comes from the pipeline's existing progress messages. Source URLs are extracted from returned research text; the original pipeline does not expose an exact count of scraped pages, so new runs show “Source analysis ready” when the reader finishes.
+Reports, critic feedback, structured sources, and evidence checks come from the pipeline's output. Stage status comes from its progress messages. The Sources tab shows which pages were read; the Evidence tab shows claim checks.
 
 History is saved inside `frontend/.data/research.sqlite3`. Runs continue if the browser closes. One run executes at a time. Provider errors appear in the UI, with a retry button. A bridge restart marks unfinished runs as interrupted.
 

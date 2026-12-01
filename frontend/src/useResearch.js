@@ -2,6 +2,36 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 const historyKey = 'fieldnote-cloud-history'
 const accessKey = 'fieldnote-access'
+const byokKey = 'fieldnote-byok'
+
+function readByok() {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(byokKey) || '{}')
+    return {
+      provider: typeof parsed.provider === 'string' ? parsed.provider : 'nvidia',
+      model: typeof parsed.model === 'string' ? parsed.model : '',
+      baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl : '',
+      llmKey: typeof parsed.llmKey === 'string' ? parsed.llmKey : (typeof parsed.nvidia === 'string' ? parsed.nvidia : ''),
+      tavily: typeof parsed.tavily === 'string' ? parsed.tavily : '',
+      firecrawl: typeof parsed.firecrawl === 'string' ? parsed.firecrawl : '',
+    }
+  } catch {
+    return { provider: 'nvidia', model: '', baseUrl: '', llmKey: '', tavily: '', firecrawl: '' }
+  }
+}
+
+function byokHeaders(keys) {
+  const headers = {}
+  if (keys?.llmKey?.trim()) {
+    headers['X-Llm-Key'] = keys.llmKey.trim()
+    if (keys.provider?.trim()) headers['X-Llm-Provider'] = keys.provider.trim()
+    if (keys.model?.trim()) headers['X-Llm-Model'] = keys.model.trim()
+    if (keys.baseUrl?.trim()) headers['X-Llm-Base-Url'] = keys.baseUrl.trim()
+  }
+  if (keys?.tavily?.trim()) headers['X-Tavily-Key'] = keys.tavily.trim()
+  if (keys?.firecrawl?.trim()) headers['X-Firecrawl-Key'] = keys.firecrawl.trim()
+  return headers
+}
 
 function accessHeaders() {
   try {
@@ -32,6 +62,7 @@ export function useResearch() {
   const [connectionError, setConnectionError] = useState('')
   const [runError, setRunError] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [byok, setByok] = useState(readByok)
   const initialized = useRef(false)
   const mode = useRef('local')
   const cloudHistory = useRef([])
@@ -125,6 +156,27 @@ export function useResearch() {
     setRunError('')
   }
 
+  async function remove(id) {
+    if (!id) return
+    setRunError('')
+    try {
+      if (mode.current === 'cloud') {
+        cloudHistory.current = cloudHistory.current.filter(item => item.id !== id)
+        try { localStorage.setItem(historyKey, JSON.stringify(cloudHistory.current)) } catch { /* Storage is optional. */ }
+        setRuns([...cloudHistory.current])
+        await request(`/research/${id}`, { method: 'DELETE' }).catch(() => {})
+      } else {
+        await request(`/research/${id}`, { method: 'DELETE' })
+        await refresh()
+      }
+      if (selection.current === id) {
+        clear()
+      }
+    } catch (error) {
+      setRunError(error.message || 'Could not delete research run.')
+    }
+  }
+
   async function unlock(value) {
     try {
       const status = await request('/health', { headers: { 'X-Research-Key': value.trim() } })
@@ -136,13 +188,37 @@ export function useResearch() {
     } catch (error) { setRunError(error.message); return false }
   }
 
+  function saveByok(nextKeys) {
+    const cleaned = {
+      provider: (nextKeys?.provider || 'nvidia').trim(),
+      model: (nextKeys?.model || '').trim(),
+      baseUrl: (nextKeys?.baseUrl || '').trim(),
+      llmKey: (nextKeys?.llmKey || '').trim(),
+      tavily: (nextKeys?.tavily || '').trim(),
+      firecrawl: (nextKeys?.firecrawl || '').trim(),
+    }
+    setByok(cleaned)
+    try {
+      if (cleaned.llmKey || cleaned.tavily || cleaned.firecrawl || cleaned.model || cleaned.baseUrl) {
+        sessionStorage.setItem(byokKey, JSON.stringify(cleaned))
+      } else {
+        sessionStorage.removeItem(byokKey)
+      }
+    } catch { /* Storage is optional. */ }
+  }
+
+  function clearByok() {
+    saveByok({ provider: 'nvidia', model: '', baseUrl: '', llmKey: '', tavily: '', firecrawl: '' })
+  }
+
   async function start(topic) {
     setSubmitting(true)
     setRunError('')
     let lastSnapshot
+    const extraHeaders = byokHeaders(byok)
     try {
       if (mode.current !== 'cloud') {
-        const next = await request('/research', { method: 'POST', body: JSON.stringify({ topic: topic.trim() }) })
+        const next = await request('/research', { method: 'POST', headers: extraHeaders, body: JSON.stringify({ topic: topic.trim() }) })
         selection.current = next.id
         setRun(next)
         setSelectedId(next.id)
@@ -151,7 +227,7 @@ export function useResearch() {
       }
       const response = await fetch('/api/research', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...accessHeaders() },
+        headers: { 'Content-Type': 'application/json', ...accessHeaders(), ...extraHeaders },
         body: JSON.stringify({ topic: topic.trim() }),
         signal: AbortSignal.timeout(295000),
       })
@@ -192,5 +268,7 @@ export function useResearch() {
     } finally { setSubmitting(false) }
   }
 
-  return { runs, run, selectedId, health, connectionError, runError, submitting, refresh, select, clear, start, unlock }
+  const hasByok = Boolean(byok.llmKey && (byok.tavily || byok.firecrawl))
+
+  return { runs, run, selectedId, health, connectionError, runError, submitting, byok, hasByok, saveByok, clearByok, refresh, select, clear, remove, start, unlock }
 }
