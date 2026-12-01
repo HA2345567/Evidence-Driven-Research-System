@@ -12,7 +12,8 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from frontend.bridge import health, now, process_event, redact
+from contextlib import contextmanager
+from frontend.bridge import _database_url, byok_env_from_headers, delete_run, health, list_runs, missing_keys, now, process_event, redact, save_run
 from frontend.bridge_worker import run as run_pipeline
 
 run_lock = Lock()
@@ -33,35 +34,66 @@ def cloud_health(provided=""):
 
 
 def initial_run(topic):
-    return {"id": uuid4().hex, "topic": topic, "status": "running", "created_at": now(), "finished_at": None, "sources": [], "pages_read": [], "report": "", "feedback": "", "score": None, "word_count": 0, "error": None, "steps": {stage: {"status": "waiting"} for stage in ("search", "reader", "writer", "critic")}}
+    stages = ("plan", "search", "reader", "writer", "verifier", "synthesis", "critic")
+    return {"id": uuid4().hex, "topic": topic, "status": "running", "created_at": now(), "finished_at": None, "sources": [], "pages_read": [], "report": "", "feedback": "", "verification": {"status": "pending", "summary": "Evidence check pending", "counts": {"supported": 0, "conflicting": 0, "unsupported": 0}, "claims": []}, "score": None, "word_count": 0, "error": None, "steps": {stage: {"status": "waiting"} for stage in stages}}
 
 
-def stream_run(topic, send, runner=None):
+@contextmanager
+def temporary_env(overrides):
+    if not overrides:
+        yield
+        return
+    previous = {key: os.environ.get(key) for key in overrides}
+    try:
+        for key, value in overrides.items():
+            os.environ[key] = value
+        yield
+    finally:
+        for key, old in previous.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+
+def stream_run(topic, send, runner=None, env_overrides=None):
     runner = runner or run_pipeline
     research = initial_run(topic)
+    extra_secrets = list((env_overrides or {}).values())
     send(research)
 
     def consume(event):
         if event["type"] == "error":
-            research.update(status="failed", error=redact(event["message"]))
+            research["trace"] = research.get("trace") or {}
+            research["trace"]["failure"] = {
+                "type": event.get("error_type", "PipelineError"),
+                "stage": next((name for name, step in research["steps"].items() if step["status"] == "running"), None),
+            }
+            research.update(status="failed", error=redact(event["message"], extra_secrets=extra_secrets))
         else:
             process_event(research, event)
         send(research)
 
     try:
-        runner(topic, consume)
+        with temporary_env(env_overrides):
+            runner(topic, consume)
         if research["status"] not in ("complete", "failed"):
             research.update(status="failed", error="The pipeline stopped before returning a result. Please retry.")
     except (BrokenPipeError, ConnectionResetError):
         raise
     except Exception as error:
-        research.update(status="failed", error=redact(str(error)))
+        research.update(status="failed", error=redact(str(error), extra_secrets=extra_secrets))
     finally:
         if research["status"] == "failed":
             for step in research["steps"].values():
                 if step["status"] == "running":
                     step.update(status="failed", finished_at=now())
         research["finished_at"] = now()
+    if _database_url():
+        try:
+            save_run(research)
+        except Exception:
+            pass
     send(research)
 
 
@@ -82,6 +114,11 @@ class handler(BaseHTTPRequestHandler):
         query = parse_qs(urlsplit(self.path).query)
         if "health" in query or urlsplit(self.path).path.endswith("/health"):
             self.json_response(200, cloud_health(self.headers.get("X-Research-Key", "")))
+        elif _database_url():
+            if not authorized(self.headers.get("X-Research-Key", "")):
+                self.json_response(401, {"detail": "Enter your deployment access code to list saved runs."})
+                return
+            self.json_response(200, list_runs())
         else:
             self.json_response(200, [])
 
@@ -89,9 +126,13 @@ class handler(BaseHTTPRequestHandler):
         if not authorized(self.headers.get("X-Research-Key", "")):
             self.json_response(401, {"detail": "Enter your deployment access code to start research."})
             return
-        config = cloud_health(self.headers.get("X-Research-Key", ""))
-        if config["missing"]:
-            self.json_response(503, {"detail": "Configure these Vercel environment variables: " + ", ".join(config["missing"])})
+        byok_env = byok_env_from_headers(self.headers)
+        missing_cloud = []
+        if not os.getenv("RESEARCH_ACCESS_KEY"):
+            missing_cloud.append("RESEARCH_ACCESS_KEY")
+        missing_cloud.extend(missing_keys(byok_env))
+        if missing_cloud:
+            self.json_response(503, {"detail": "Configure these environment variables or provide BYOK keys: " + ", ".join(missing_cloud)})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -117,8 +158,25 @@ class handler(BaseHTTPRequestHandler):
                 self.wfile.write((json.dumps(research, ensure_ascii=True) + "\n").encode("utf-8"))
                 self.wfile.flush()
 
-            stream_run(topic, send)
+            stream_run(topic, send, env_overrides=byok_env)
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
             run_lock.release()
+
+    def do_DELETE(self):
+        if not authorized(self.headers.get("X-Research-Key", "")):
+            self.json_response(401, {"detail": "Enter your deployment access code to delete runs."})
+            return
+        run_id = urlsplit(self.path).path.removeprefix("/api/research/").strip()
+        if not run_id:
+            run_id = parse_qs(urlsplit(self.path).query).get("id", [""])[0].strip()
+        if not run_id:
+            self.json_response(404, {"detail": "Research run not found"})
+            return
+        if _database_url():
+            deleted = delete_run(run_id)
+            if not deleted:
+                self.json_response(404, {"detail": "Research run not found"})
+                return
+        self.json_response(200, {"deleted": True, "id": run_id})

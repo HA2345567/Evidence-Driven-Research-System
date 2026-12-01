@@ -6,3 +6,7 @@ __pycache__/
 *.py[cod]
 *.log
 .vercel/
+evals/snapshots/
+evals/results/
+evals/source_cache/
+node_modules/

@@ -27,7 +27,13 @@ def successful_pipeline(topic, emit):
 
 class CloudTests(unittest.TestCase):
     def setUp(self):
-        self.environment = patch.dict(os.environ, {"RESEARCH_ACCESS_KEY": "private-access-code", "NVIDIA_API_KEY": "nvidia-test-secret", "TAVILY_API_KEY": "tavily-test-secret"})
+        self.environment = patch.dict(os.environ, {
+            "RESEARCH_ACCESS_KEY": "private-access-code",
+            "NVIDIA_API_KEY": "nvidia-test-secret",
+            "TAVILY_API_KEY": "tavily-test-secret",
+            "DATABASE_URL": "",
+            "PINECONE_API_KEY": "",
+        })
         self.environment.start()
         self.addCleanup(self.environment.stop)
 
