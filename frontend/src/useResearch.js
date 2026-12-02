@@ -177,17 +177,6 @@ export function useResearch() {
     }
   }
 
-  async function unlock(value) {
-    try {
-      const status = await request('/health', { headers: { 'X-Research-Key': value.trim() } })
-      if (status.authentication_required) throw new Error('That access code was not recognized.')
-      sessionStorage.setItem(accessKey, value.trim())
-      setHealth(status)
-      setRunError('')
-      return true
-    } catch (error) { setRunError(error.message); return false }
-  }
-
   function saveByok(nextKeys) {
     const cleaned = {
       provider: (nextKeys?.provider || 'nvidia').trim(),
@@ -270,5 +259,5 @@ export function useResearch() {
 
   const hasByok = Boolean(byok.llmKey && (byok.tavily || byok.firecrawl))
 
-  return { runs, run, selectedId, health, connectionError, runError, submitting, byok, hasByok, saveByok, clearByok, refresh, select, clear, remove, start, unlock }
+  return { runs, run, selectedId, health, connectionError, runError, submitting, byok, hasByok, saveByok, clearByok, refresh, select, clear, remove, start }
 }

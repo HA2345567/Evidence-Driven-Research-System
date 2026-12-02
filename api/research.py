@@ -13,7 +13,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from contextlib import contextmanager
-from frontend.bridge import _database_url, byok_env_from_headers, delete_run, health, list_runs, missing_keys, now, process_event, redact, save_run
+from frontend.bridge import LLM_SECRET_ENVS, _database_url, byok_env_from_headers, delete_run, health, list_runs, missing_keys, now, process_event, redact, save_run
 from frontend.bridge_worker import run as run_pipeline
 
 run_lock = Lock()
@@ -56,7 +56,7 @@ def temporary_env(overrides):
                 os.environ[key] = old
 
 
-def stream_run(topic, send, runner=None, env_overrides=None):
+def stream_run(topic, send, runner=None, env_overrides=None, persist=True):
     runner = runner or run_pipeline
     research = initial_run(topic)
     extra_secrets = list((env_overrides or {}).values())
@@ -89,7 +89,7 @@ def stream_run(topic, send, runner=None, env_overrides=None):
                 if step["status"] == "running":
                     step.update(status="failed", finished_at=now())
         research["finished_at"] = now()
-    if _database_url():
+    if persist and _database_url():
         research["trace"] = research.get("trace") or {}
         research["trace"]["persistence"] = {"backend": "postgresql", "status": "saved"}
         try:
@@ -132,14 +132,21 @@ class handler(BaseHTTPRequestHandler):
             self.json_response(200, [])
 
     def do_POST(self):
-        if not authorized(self.headers.get("X-Research-Key", "")):
-            self.json_response(401, {"detail": "Enter your deployment access code to start research."})
-            return
         byok_env = byok_env_from_headers(self.headers)
-        missing_cloud = []
-        if not os.getenv("RESEARCH_ACCESS_KEY"):
-            missing_cloud.append("RESEARCH_ACCESS_KEY")
-        missing_cloud.extend(missing_keys(byok_env))
+        owner_access = authorized(self.headers.get("X-Research-Key", ""))
+        complete_byok = bool(
+            (byok_env.get("LLM_API_KEY") or byok_env.get("NVIDIA_API_KEY"))
+            and (byok_env.get("TAVILY_API_KEY") or byok_env.get("FIRECRAWL_API_KEY"))
+        )
+        if not owner_access and not complete_byok:
+            self.json_response(401, {"detail": "Add your model API key and a Tavily or Firecrawl key in API Keys (BYOK) to start research."})
+            return
+        if not owner_access:
+            # Public BYOK must never fall back to deployment-owned services.
+            isolated = {name: "" for name in (*LLM_SECRET_ENVS, "TAVILY_API_KEY", "FIRECRAWL_API_KEY", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX", "LLM_MODEL", "LLM_BASE_URL")}
+            isolated["LLM_PROVIDER"] = "nvidia"
+            byok_env = {**isolated, **byok_env}
+        missing_cloud = missing_keys(byok_env)
         if missing_cloud:
             self.json_response(503, {"detail": "Configure these environment variables or provide BYOK keys: " + ", ".join(missing_cloud)})
             return
@@ -167,7 +174,7 @@ class handler(BaseHTTPRequestHandler):
                 self.wfile.write((json.dumps(research, ensure_ascii=True) + "\n").encode("utf-8"))
                 self.wfile.flush()
 
-            stream_run(topic, send, env_overrides=byok_env)
+            stream_run(topic, send, env_overrides=byok_env, persist=owner_access)
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:

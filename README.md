@@ -99,7 +99,7 @@ flowchart TB
     BRIDGE -->|"Worker subprocess"| WORKER["Pipeline worker adapter"]
     BRIDGE <-->|"Run state and checkpoints"| SQL[("SQLite or PostgreSQL")]
 
-    UI -->|"Cloud request with access code"| CLOUD["Vercel Python function"]
+    UI -->|"Cloud request with BYOK headers"| CLOUD["Vercel Python function"]
     CLOUD -->|"In-request execution"| WORKER
     CLOUD -->|"NDJSON run snapshots"| UI
     CLOUD -->|"Completed run, when configured"| PG[("PostgreSQL")]
@@ -232,7 +232,7 @@ TAVILY_API_KEY=your_tavily_api_key
 | Variable | Purpose |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL URL. The local bridge falls back to `frontend/.data/research.sqlite3` when absent. |
-| `RESEARCH_ACCESS_KEY` | Shared deployment access code required by the cloud adapter |
+| `RESEARCH_ACCESS_KEY` | Optional owner API credential for deployment-owned services and shared saved history; public BYOK does not require it |
 | `BRIDGE_HOST` | Local bridge bind address, default `127.0.0.1` |
 | `BRIDGE_PORT` | Bridge port, default `8000` |
 | `PINECONE_API_KEY` | Optional Pinecone credential |
@@ -249,7 +249,7 @@ Changing the bridge port also requires updating the proxy targets in `frontend/v
 
 The **API Keys (BYOK)** dialog accepts a provider, optional model name, model API key, search key, and optional custom endpoint. The app retains these values in the tab's `sessionStorage` and sends them to the backend in request headers. They are forwarded to the configured services for the requested run.
 
-The deployment access code also uses `sessionStorage`. Cloud history and reports use `localStorage`. Provider credentials are excluded from stored run payloads by the normal request path.
+Public BYOK users can start research with their model key and a Tavily or Firecrawl key, without a deployment unlock form. These runs use browser-local history; deployment-owned model/search credentials, PostgreSQL persistence, and Pinecone indexing are disabled for unauthenticated BYOK requests. Owner API requests can still use `X-Research-Key` for deployment-owned services and shared saved history. Cloud history and reports use `localStorage`. Provider credentials are excluded from stored run payloads by the normal request path.
 
 ## Local and cloud behavior
 
@@ -293,7 +293,7 @@ The local API responds with `422` for invalid topics, `409` for an existing acti
 
 ### Cloud endpoints
 
-The cloud adapter exposes `/api/research`. The `/api/health` rewrite points to its health handler. Cloud research requests require the access code in `X-Research-Key`.
+The cloud adapter exposes `/api/research`. The `/api/health` rewrite points to its health handler. Cloud research requests accept complete BYOK credentials without `X-Research-Key`. Requests using deployment-owned services, listing shared PostgreSQL history, or deleting stored runs require the owner credential in `X-Research-Key`.
 
 Cloud `POST` returns `application/x-ndjson`. Each line is a JSON run snapshot. Cloud `GET` can list PostgreSQL runs when a database is configured and the request is authorized. Cloud deletion also accepts an `id` query parameter. The frontend maintains browser-local history for display.
 

@@ -3,7 +3,7 @@ import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   ArrowDownToLine, ArrowUp, ArrowUpRight, BookOpen, Check, ChevronDown,
-  Copy, FileText, Globe2, KeyRound, Layers3, LoaderCircle, LockKeyhole,
+  Copy, FileText, Globe2, KeyRound, Layers3, LoaderCircle,
   MessageSquareText, PanelLeft, Plus, ShieldCheck, Sparkles, Trash2, X,
 } from 'lucide-react'
 import { useResearch } from './useResearch'
@@ -168,12 +168,10 @@ function buildTimelineSpans(run) {
 export default function App() {
   const {
     runs, run, selectedId, health, connectionError, runError, submitting,
-    byok, hasByok, saveByok, clearByok, refresh, select, clear, remove, start, unlock,
+    byok, hasByok, saveByok, clearByok, refresh, select, clear, remove, start,
   } = useResearch()
   const [topic, setTopic] = useState('')
   const [tab, setTab] = useState('report')
-  const [accessCode, setAccessCode] = useState('')
-  const [unlocking, setUnlocking] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 760)
   const [keysOpen, setKeysOpen] = useState(false)
   const [byokDraft, setByokDraft] = useState(byok)
@@ -209,7 +207,7 @@ export default function App() {
 
   const activeRun = runs.find(item => inProgress(item.status))
   const running = inProgress(run?.status)
-  const ready = Boolean(health && !health.authentication_required && (health.status === 'ready' || hasByok))
+  const ready = Boolean(health && (hasByok || (!health.authentication_required && health.status === 'ready')))
   const sources = run?.sources ?? []
   const verification = run?.verification
   const verificationCounts = verification?.counts ?? {}
@@ -432,25 +430,6 @@ export default function App() {
 
         <main className="gpt-scroll">
           <div className="gpt-thread">
-            {health?.authentication_required && (
-              <form
-                className="deployment-access"
-                onSubmit={async event => {
-                  event.preventDefault()
-                  setUnlocking(true)
-                  if (await unlock(accessCode)) setAccessCode('')
-                  setUnlocking(false)
-                }}
-              >
-                <div><LockKeyhole size={16} /><label htmlFor="access-code">Private research workspace</label></div>
-                <p>Enter your deployment access code to use the research agents.</p>
-                <div>
-                  <input id="access-code" type="password" value={accessCode} onChange={e => setAccessCode(e.target.value)} autoComplete="current-password" placeholder="Deployment access code" />
-                  <button className="button button-outline" disabled={!accessCode.trim() || unlocking}>{unlocking ? 'Checking…' : 'Unlock'}</button>
-                </div>
-              </form>
-            )}
-
             {error && (
               <div className="notice notice-error" role="alert">
                 <span>{error}</span>

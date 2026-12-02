@@ -120,6 +120,52 @@ class CloudTests(unittest.TestCase):
                         self.assertIn("quota", body)
                         self.assertNotIn("private-db-secret", body)
 
+    def test_public_byok_uses_only_supplied_services_without_shared_persistence(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), cloud.handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/api/research"
+
+        def public_pipeline(topic, emit):
+            self.assertEqual(os.getenv('LLM_API_KEY'), 'user-model-key')
+            self.assertEqual(os.getenv('LLM_PROVIDER'), 'openai')
+            self.assertEqual(os.getenv('TAVILY_API_KEY'), '')
+            self.assertEqual(os.getenv('FIRECRAWL_API_KEY'), 'user-search-key')
+            for name in ('NVIDIA_API_KEY', 'OPENAI_API_KEY', 'DATABASE_URL', 'PINECONE_API_KEY'):
+                self.assertEqual(os.getenv(name), '')
+            successful_pipeline(topic, emit)
+
+        with patch.dict(os.environ, {'DATABASE_URL': 'postgresql://private.invalid/db', 'PINECONE_API_KEY': 'server-vector-key', 'OPENAI_API_KEY': 'server-model-key', 'RESEARCH_ACCESS_KEY': ''}), \
+             patch.object(cloud, 'run_pipeline', side_effect=public_pipeline), \
+             patch.object(cloud, 'save_run') as save:
+            request = urllib.request.Request(url, data=b'{"topic":"BYOK research"}', headers={
+                'Content-Type': 'application/json', 'X-Llm-Key': 'user-model-key',
+                'X-Llm-Provider': 'openai', 'X-Firecrawl-Key': 'user-search-key',
+            })
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(response.status, 200)
+                snapshots = [json.loads(line) for line in response]
+            self.assertEqual(snapshots[-1]['status'], 'complete')
+            save.assert_not_called()
+            self.assertEqual(os.environ['OPENAI_API_KEY'], 'server-model-key')
+            self.assertEqual(os.environ['DATABASE_URL'], 'postgresql://private.invalid/db')
+
+    def test_partial_byok_cannot_use_server_key_fallback(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), cloud.handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/api/research"
+        with patch.object(cloud, 'run_pipeline') as runner:
+            for headers in ({'X-Llm-Key': 'only-model'}, {'X-Tavily-Key': 'only-search'}):
+                request = urllib.request.Request(url, data=b'{"topic":"BYOK research"}', headers=headers)
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(request)
+                with caught.exception as response:
+                    self.assertEqual(response.code, 401)
+            runner.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
