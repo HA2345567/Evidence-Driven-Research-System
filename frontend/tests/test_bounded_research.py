@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 from research.agents import planner_prompt, writer_prompt, verifier_prompt, synthesis_prompt, critic_prompt
-from research.pipeline import _normalize_report_citations, _parse_plan, _parse_verification, _replay_sources, run_research_pipeline
+from research.pipeline import _normalize_report_citations, _parse_plan, _parse_verification, _parse_indexed_verification, _tool_page_records, _replay_sources, run_research_pipeline
 from research.tools import _domain_allowed, _public_http_url, _robots_allowed, _robots_cache, build_bounded_scrape_tool, build_bounded_search_tool
 
 
@@ -16,6 +16,31 @@ URL = "https://docs.python.org/3/library/asyncio.html"
 
 
 class BoundedResearchTests(unittest.TestCase):
+    def test_middleware_error_is_not_page_evidence_or_a_replacement_for_valid_content(self):
+        from langchain_core.messages import AIMessage, ToolMessage
+        call = AIMessage(content='', tool_calls=[{'id': 'call-1', 'name': 'scrape_url', 'args': {'url': URL}}])
+        failure = ToolMessage(content="Tool call limit exceeded. Do not call 'scrape_url' again.", name='scrape_url', tool_call_id='call-1', status='error')
+        result = _tool_page_records([call, failure], {URL: {}})
+        self.assertEqual(result[URL]['status'], 'failed')
+        self.assertNotIn('content', result[URL])
+        success = ToolMessage(content=json.dumps({'status': 'read', 'content': 'Actual retrieved document content.'}), name='scrape_url', tool_call_id='call-1')
+        result = _tool_page_records([call, success, failure], {URL: {}})
+        self.assertEqual(result[URL]['content'], 'Actual retrieved document content.')
+
+    def test_multiple_passages_still_require_valid_cited_evidence(self):
+        report = 'The documentation contains three related findings [source-1].'
+        sources = [{'id': 'source-1', 'status': 'read', 'content': 'First finding is present. Second finding is present. Third finding is present.'}]
+        claims = [{'claim_index': 1, 'text': report, 'citations': ['source-1']}]
+        evidence = [{'evidence_id': i, 'source_id': 'source-1', 'text': text} for i, text in enumerate(['First finding is present.', 'Second finding is present.', 'Third finding is present.'], 1)]
+        payload = {'claims': [{'claim_index': 1, 'status': 'supported', 'evidence': [{'evidence_id': i, 'stance': 'supports'} for i in (1, 2, 3)]}]}
+        result = _parse_indexed_verification(json.dumps(payload), report, sources, claims, evidence)
+        self.assertEqual(result['status'], 'complete')
+        self.assertEqual(len(result['claims'][0]['evidence']), 3)
+        payload['claims'][0]['evidence'][2]['evidence_id'] = 999
+        result = _parse_indexed_verification(json.dumps(payload), report, sources, claims, evidence)
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertEqual(result['validation_error'], 'Unknown evidence index')
+
     def test_prose_source_citations_preserve_code_links_and_unknown_ids(self):
         report = 'Source-1 reports a result. [source-1] [Source-1] Source-9\n`Source-1`\n```text\nSource-1\n```\nhttps://example.com/Source-1'
         expected = '[source-1] reports a result. [source-1] [Source-1] Source-9\n`Source-1`\n```text\nSource-1\n```\nhttps://example.com/Source-1'
@@ -130,6 +155,16 @@ class BoundedResearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside approved"):
             _replay_sources(snapshot, DOMAIN)
 
+    def test_resume_preserves_source_ids_when_failed_pages_are_absent(self):
+        snapshot = {"sources": [{"id": "source-3", "url": URL, "title": "Python", "content": "Original evidence."}]}
+        self.assertEqual(_replay_sources(snapshot, DOMAIN)[0]["id"], 'source-3')
+
+    def test_snapshot_rejects_duplicate_source_ids(self):
+        snapshot = {"sources": [{"id": "source-1", "url": URL, "content": "First source."},
+                                {"id": "source-1", "url": 'https://docs.python.org/3/', "content": "Second source."}]}
+        with self.assertRaisesRegex(ValueError, 'ID is invalid or duplicated'):
+            _replay_sources(snapshot, DOMAIN)
+
     def test_reader_checkpoint_resumes_without_search_or_fetch(self):
         report = "Evidence is present [source-1]."
         source = {"id": "source-1", "url": URL, "title": "Docs", "status": "read",
@@ -151,6 +186,9 @@ class BoundedResearchTests(unittest.TestCase):
         self.assertEqual(state["report"], report)
         self.assertEqual(state["verification"]["counts"]["supported"], 1)
         self.assertEqual(state["trace"]["tool_calls"], 0)
+        self.assertTrue(state["trace"]["model"])
+        self.assertEqual(set(state["trace"]["stage_durations_ms"]), {'plan', 'search', 'reader', 'writer', 'verifier', 'synthesis', 'critic'})
+        self.assertTrue(all(value >= 0 for value in state["trace"]["stage_durations_ms"].values()))
         critic_input = critic.invoke.call_args.args[0]
         self.assertEqual(critic_input["topic"], "Research question")
         self.assertEqual(json.loads(critic_input["sources"])[0]["content"], source["content"])

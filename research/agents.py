@@ -369,7 +369,8 @@ does not establish support. Missing evidence is not a contradiction. An uncited
 passage must have status unsupported and an empty evidence array. Recommendations
 are not established facts merely because their wording sounds reasonable.
 
-Return at most two evidence selections per passage. Each selection needs evidence_id
+Prefer one or two evidence selections per passage; use up to eight when needed to
+cover several material assertions. Each selection needs evidence_id
 and stance, either supports or contradicts. Unsupported may use an empty evidence
 array. Supported and conflicting require actual evidence selections.
 

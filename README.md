@@ -265,7 +265,7 @@ The deployment access code also uses `sessionStorage`. Cloud history and reports
 | Closing the page | Local worker can continue | Keep the page open to receive the result |
 | Recovery | Checkpoint scheduling for interrupted runs with read sources | Partial browser runs are marked failed after reload |
 
-The local worker's checkpoint loader currently reads SQLite. PostgreSQL-backed checkpoint recovery needs further integration. The cloud UI reads its browser-local history even when the API saves completed runs to PostgreSQL.
+The local worker loads checkpoints from the configured SQLite or PostgreSQL store and preserves source IDs during replay. The cloud UI reads browser-local history even when the API saves completed runs to PostgreSQL. Cloud snapshots expose persistence failures in `trace.persistence`.
 
 Cloud execution is bounded by the configured **300-second function duration** and a **295-second client timeout**.
 
@@ -428,7 +428,7 @@ multi-agent-system/
 | Run says Needs review | Check unsupported/conflicting claims, verification availability, sources, and the critic score. |
 | Cloud run stops near five minutes | The client and function have execution limits. Retry with a narrower topic. Partial snapshots remain in browser history. |
 | History differs between browsers | Cloud UI history is stored in each browser's local storage. |
-| PostgreSQL checkpoint resume fails | The worker checkpoint loader currently reads SQLite. PostgreSQL recovery needs additional integration. |
+| PostgreSQL checkpoint resume fails | Check database connectivity and account quotas. The worker uses the same configured database as the bridge. |
 | Pinecone records zero chunks | Check credentials, index settings, and service availability. Report generation can continue after indexing fails. |
 | Model provider rejects requests | Verify the model and the endpoint's OpenAI-compatible protocol support. |
 

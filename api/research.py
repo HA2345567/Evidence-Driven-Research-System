@@ -90,10 +90,14 @@ def stream_run(topic, send, runner=None, env_overrides=None):
                     step.update(status="failed", finished_at=now())
         research["finished_at"] = now()
     if _database_url():
+        research["trace"] = research.get("trace") or {}
+        research["trace"]["persistence"] = {"backend": "postgresql", "status": "saved"}
         try:
             save_run(research)
-        except Exception:
-            pass
+        except Exception as error:
+            research["trace"]["persistence"] = {
+                "backend": "postgresql", "status": "unavailable", "error_type": type(error).__name__,
+            }
     send(research)
 
 
@@ -118,7 +122,12 @@ class handler(BaseHTTPRequestHandler):
             if not authorized(self.headers.get("X-Research-Key", "")):
                 self.json_response(401, {"detail": "Enter your deployment access code to list saved runs."})
                 return
-            self.json_response(200, list_runs())
+            try:
+                runs = list_runs()
+            except Exception:
+                self.json_response(503, {"detail": "Saved history is temporarily unavailable. Check database connectivity and quota. Browser history remains available."})
+                return
+            self.json_response(200, runs)
         else:
             self.json_response(200, [])
 
@@ -175,7 +184,11 @@ class handler(BaseHTTPRequestHandler):
             self.json_response(404, {"detail": "Research run not found"})
             return
         if _database_url():
-            deleted = delete_run(run_id)
+            try:
+                deleted = delete_run(run_id)
+            except Exception:
+                self.json_response(503, {"detail": "Saved history is temporarily unavailable. The run was not deleted. Check database connectivity and quota."})
+                return
             if not deleted:
                 self.json_response(404, {"detail": "Research run not found"})
                 return

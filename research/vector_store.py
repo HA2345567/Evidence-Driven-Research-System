@@ -86,7 +86,7 @@ def upsert_sources(sources, namespace=DEFAULT_NAMESPACE):
         return 0
     index = ensure_index()
     for start in range(0, len(records), 96):
-        index.upsert_records(namespace, records[start:start + 96])
+        index.upsert_records(namespace=namespace, records=records[start:start + 96])
     return len(records)
 
 

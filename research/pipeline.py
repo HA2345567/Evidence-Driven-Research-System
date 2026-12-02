@@ -36,14 +36,19 @@ def _replay_sources(snapshot, allowed_domains):
         raise ValueError("Snapshot needs 1 to 8 fetched source records")
     checked = []
     seen = set()
+    source_ids = set()
     for index, item in enumerate(sources, 1):
         if not isinstance(item, dict) or not isinstance(item.get("content"), str) or not item["content"].strip():
             raise ValueError("Snapshot source has no fetched content")
         url = str(item.get("url", ""))
         if not _domain_allowed(url, allowed_domains) or url in seen or urlsplit(url).scheme not in ("http", "https"):
             raise ValueError("Snapshot source is duplicate or outside approved domains")
+        source_id = str(item.get("id") or f"source-{index}")
+        if not re.fullmatch(r"source-\d+", source_id) or source_id in source_ids:
+            raise ValueError("Snapshot source ID is invalid or duplicated")
+        source_ids.add(source_id)
         seen.add(url)
-        checked.append({"id": f"source-{index}", "title": str(item.get("title") or urlsplit(url).hostname),
+        checked.append({"id": source_id, "title": str(item.get("title") or urlsplit(url).hostname),
                         "url": url, "snippet": "", "retrieved_at": item.get("retrieved_at"),
                         "read_at": item.get("read_at"), "status": "read", "content": item["content"][:6000]})
     return checked
@@ -105,6 +110,11 @@ def _tool_page_records(messages, records_by_url):
         url = tool_urls.get(getattr(message, "tool_call_id", ""), "")
         if url not in records_by_url or not isinstance(message.content, str):
             continue
+        if getattr(message, "status", None) == "error" or message.content.lstrip().startswith("Tool call limit exceeded."):
+            # Middleware failures are control messages, never retrieved evidence.
+            if read_records.get(url, {}).get("status") != "read":
+                read_records[url] = {"status": "failed", "error": message.content[:300]}
+            continue
         try:
             result = json.loads(message.content)
             if not isinstance(result, dict):
@@ -114,7 +124,8 @@ def _tool_page_records(messages, records_by_url):
             if not message.content.strip() or message.content.lstrip().lower().startswith("could not scrape"):
                 continue
             result = {"status": "read", "content": message.content}
-        read_records[url] = result
+        if result.get("status") == "read" or read_records.get(url, {}).get("status") != "read":
+            read_records[url] = result
     return read_records
 
 
@@ -206,7 +217,7 @@ def _parse_indexed_verification(raw, report, sources, claims, evidence):
                 raise ValueError("Unknown or repeated claim index")
             target = claim_by_index[index]
             selections = item.get("evidence")
-            if item.get("status") not in ("supported", "conflicting", "unsupported") or not isinstance(selections, list) or len(selections) > 2:
+            if item.get("status") not in ("supported", "conflicting", "unsupported") or not isinstance(selections, list) or len(selections) > 8:
                 raise ValueError("Invalid evidence assessment")
             if item["status"] != "unsupported" and not selections:
                 raise ValueError("A positive assessment requires evidence")
@@ -234,8 +245,9 @@ def _parse_indexed_verification(raw, report, sources, claims, evidence):
             elif assessments[index] != checked["status"]:
                 raise ValueError("Assessment does not match the selected evidence")
         return {**_verification_result(parsed["claims"]), "scope": "selected_report_passages"}
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError) as exc:
         return {"status": "unavailable", "reason": "invalid_selection",
+                "validation_error": str(exc),
                 "summary": "The verifier returned invalid passage selections. Claims remain unverified.",
                 "counts": {"supported": 0, "conflicting": 0, "unsupported": 0}, "claims": []}
 

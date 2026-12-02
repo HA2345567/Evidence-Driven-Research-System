@@ -42,6 +42,10 @@ class DatabaseAndVectorStoreTests(unittest.TestCase):
 
     def test_vector_store_chunks_upserts_and_queries(self):
         fake_index = MagicMock()
+        def keyword_only_upsert(*, namespace, records):
+            self.assertEqual(namespace, vector_store.DEFAULT_NAMESPACE)
+            self.assertTrue(records)
+        fake_index.upsert_records.side_effect = keyword_only_upsert
         fake_index.search.return_value = {
             "result": {
                 "hits": [{

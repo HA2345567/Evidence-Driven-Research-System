@@ -70,6 +70,18 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(snapshots[-1]["status"], "failed")
         self.assertEqual(snapshots[-1]["steps"]["reader"]["status"], "failed")
         self.assertNotIn("nvidia-test-secret", snapshots[-1]["error"])
+        self.assertEqual(snapshots[-1]["trace"]["failure"]["stage"], "reader")
+
+    def test_storage_failure_remains_visible_without_losing_streamed_report(self):
+        snapshots = []
+        with patch.dict(os.environ, {"DATABASE_URL": 'postgresql://example.invalid/db'}), \
+             patch.object(cloud, 'save_run', side_effect=RuntimeError('private-storage-secret')):
+            cloud.stream_run('A topic', lambda item: snapshots.append(json.loads(json.dumps(item))), runner=successful_pipeline)
+        final = snapshots[-1]
+        self.assertEqual(final['status'], 'complete')
+        self.assertEqual(final['trace']['persistence']['status'], 'unavailable')
+        self.assertEqual(final['trace']['persistence']['error_type'], 'RuntimeError')
+        self.assertNotIn('private-storage-secret', json.dumps(final))
 
     def test_http_auth_and_stream_contract(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), cloud.handler)
@@ -87,6 +99,26 @@ class CloudTests(unittest.TestCase):
             self.assertIn("application/x-ndjson", response.headers["Content-Type"])
             snapshots = [json.loads(line) for line in response]
         self.assertEqual(snapshots[-1]["status"], "complete")
+
+    def test_database_outage_returns_safe_retryable_history_errors(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), cloud.handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/api/research?id=audit-test"
+        with patch.dict(os.environ, {"DATABASE_URL": "postgresql://example.invalid/db"}), \
+             patch.object(cloud, "list_runs", side_effect=RuntimeError("private-db-secret")), \
+             patch.object(cloud, "delete_run", side_effect=RuntimeError("private-db-secret")):
+            for method in ("GET", "DELETE"):
+                with self.subTest(method=method):
+                    request = urllib.request.Request(url, method=method, headers={"X-Research-Key": "private-access-code"})
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        urllib.request.urlopen(request)
+                    with caught.exception as response:
+                        self.assertEqual(response.code, 503)
+                        body = response.read().decode()
+                        self.assertIn("quota", body)
+                        self.assertNotIn("private-db-secret", body)
 
 
 if __name__ == "__main__":
